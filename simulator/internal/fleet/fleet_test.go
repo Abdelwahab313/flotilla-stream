@@ -64,26 +64,9 @@ func hash(pts [][]roadgraph.LonLat) [32]byte {
 }
 
 // The check is independent of the drivers' own idea of their edge: every point is
-// tested against all edges of the graph, prefiltered by a grid of edge bounding boxes.
+// tested against the nearest edge of the whole graph.
 func TestDriversStayOnRoad(t *testing.T) {
 	g := maadi(t)
-	const cellDeg, padDeg = 0.002, 0.00005 // 0.00005° is at least 4.8 m at this latitude
-	type cell struct{ x, y int }
-	at := func(lon, lat float64) cell { return cell{int(math.Floor(lon / cellDeg)), int(math.Floor(lat / cellDeg))} }
-	grid := map[cell][]int{}
-	for i, e := range g.Edges {
-		w, s, east, n := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-		for _, p := range e.Geom {
-			w, s, east, n = min(w, p.Lon), min(s, p.Lat), max(east, p.Lon), max(n, p.Lat)
-		}
-		lo, hi := at(w-padDeg, s-padDeg), at(east+padDeg, n+padDeg)
-		for x := lo.x; x <= hi.x; x++ {
-			for y := lo.y; y <= hi.y; y++ {
-				grid[cell{x, y}] = append(grid[cell{x, y}], i)
-			}
-		}
-	}
-
 	maxSpeed := 0.0
 	for _, e := range g.Edges {
 		maxSpeed = max(maxSpeed, roadgraph.SpeedMPS(e.Highway))
@@ -93,14 +76,7 @@ func TestDriversStayOnRoad(t *testing.T) {
 	for i, ps := range pts {
 		for j, p := range ps {
 			points++
-			best := math.Inf(1)
-			for _, ei := range grid[at(p.Lon, p.Lat)] {
-				best = min(best, roadgraph.DistanceToLineM(p, g.Edges[ei].Geom))
-				if best <= 1 {
-					break
-				}
-			}
-			if best > 1 {
+			if _, best := g.NearestEdgeM(p); best > 1 {
 				t.Fatalf("driver %d step %d: %v is %.2f m from the nearest edge", i, j, p, best)
 			}
 			if j > 0 {

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sync"
 )
 
 // MaxFileBytes is the hard limit on each embedded, gzipped graph file.
@@ -131,6 +132,8 @@ type Graph struct {
 	// outEdges[outStart[v]:outStart[v+1]], in Edges order.
 	outStart []int32
 	outEdges []int32
+	gridOnce sync.Once
+	grid     map[gridCell][]int32
 }
 
 // Stats are counted from the loaded graph.
