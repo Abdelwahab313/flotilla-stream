@@ -54,7 +54,7 @@ func run() error {
 	cfg := config{
 		addr:      getenv("PROJECTOR_ADDR", "127.0.0.1:8082"),
 		brokers:   strings.Split(getenv("KAFKA_BROKERS", "localhost:9092"), ","),
-		redisAddr: getenv("REDIS_ADDR", "localhost:6379"),
+		redisAddr: getenv("REDIS_ADDR", "localhost:16379"),
 	}
 
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.redisAddr})

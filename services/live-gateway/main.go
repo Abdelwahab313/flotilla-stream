@@ -51,7 +51,7 @@ func run() error {
 	if err != nil || drainDelay < 0 {
 		return fmt.Errorf("SHUTDOWN_DRAIN_DELAY: want a duration like 5s, got %q", os.Getenv("SHUTDOWN_DRAIN_DELAY"))
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: getenv("REDIS_ADDR", "localhost:6379")})
+	rdb := redis.NewClient(&redis.Options{Addr: getenv("REDIS_ADDR", "localhost:16379")})
 	defer rdb.Close()
 
 	web, err := fs.Sub(webFS, "web")
