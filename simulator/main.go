@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,15 +25,14 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Abdelwahab313/flotilla-stream/internal/telemetry"
+	"github.com/Abdelwahab313/flotilla-stream/simulator/internal/fleet"
+	"github.com/Abdelwahab313/flotilla-stream/simulator/roadgraph"
 )
 
 const (
-	service      = "simulator"
-	centreLat    = 30.0444
-	centreLon    = 31.2357
-	radiusDeg    = 0.004
-	stepsPerLap  = 120
-	reportPeriod = time.Second
+	service       = "simulator"
+	reportPeriod  = time.Second
+	summaryPeriod = 10 * time.Second
 )
 
 type report struct {
@@ -49,6 +52,22 @@ func main() {
 }
 
 func run() error {
+	n := flag.Int("drivers", 1, "number of simulated drivers")
+	district := flag.String("district", roadgraph.Default, fmt.Sprintf("district to drive, one of %v", roadgraph.Districts()))
+	seed := flag.Uint64("seed", 1, "seed for start points, destinations, waits and report phases")
+	flag.Parse()
+	if *n < 1 {
+		return fmt.Errorf("-drivers %d: need at least 1", *n)
+	}
+	g, err := roadgraph.Load(*district)
+	if err != nil {
+		return err
+	}
+	drivers, err := fleet.New(g, *n, *seed)
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -60,37 +79,87 @@ func run() error {
 
 	url := getenv("INGEST_URL", "http://127.0.0.1:8081/v1/positions")
 	token := getenv("INGEST_TOKEN", "dev-token")
-	fleet := getenv("FLEET_ID", "fleet-demo")
-	driver := getenv("DRIVER_ID", "D-118")
+	fleetID := getenv("FLEET_ID", "fleet-demo")
 
-	hc := &http.Client{Timeout: 5 * time.Second, Transport: otelhttp.NewTransport(http.DefaultTransport)}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = *n
+	tr.MaxIdleConnsPerHost = *n
+	hc := &http.Client{Timeout: 5 * time.Second, Transport: otelhttp.NewTransport(tr)}
 	tracer := otel.Tracer(service)
 
-	// Until device sessions arrive (decision 4, R1), the sequence starts at boot
-	// time so a restarted simulator is not held behind its previous run's seq.
-	seq := time.Now().UnixMilli()
-	slog.Info("reporting", "url", url, "fleet_id", fleet, "driver_id", driver, "first_seq", seq)
+	// Until device sessions arrive (decision 4, R1), each driver's sequence starts
+	// at boot time so a restarted simulator is not held behind its previous run's seq.
+	bootSeq := time.Now().UnixMilli()
+	slog.Info("reporting", "url", url, "fleet_id", fleetID, "district", *district, "drivers", *n, "seed", *seed, "first_seq", bootSeq)
 
-	tick := time.NewTicker(reportPeriod)
-	defer tick.Stop()
-	for step := 0; ; step++ {
-		angle := 2 * math.Pi * float64(step%stepsPerLap) / stepsPerLap
-		r := report{
-			FleetID:  fleet,
-			DriverID: driver,
-			Seq:      seq,
-			DeviceTS: time.Now().UTC(),
-			Lat:      centreLat + radiusDeg*math.Sin(angle),
-			Lon:      centreLon + radiusDeg*math.Cos(angle)/math.Cos(centreLat*math.Pi/180),
-		}
-		if err := send(ctx, hc, tracer, url, token, r); err != nil {
-			slog.Warn("report failed", "seq", r.Seq, "err", err)
-		}
-		seq++
+	// sent counts reports posted (answered or not), failed those of them not
+	// answered 202, missed the report periods a driver skipped because a send
+	// blocked past its tick.
+	var sent, failed, missed atomic.Int64
+	var lastErr atomic.Pointer[string]
+	phases := rand.New(rand.NewPCG(*seed, math.MaxUint64))
+	var wg sync.WaitGroup
+	for _, d := range drivers {
+		// Spread the drivers over the first second so they do not all send on the same tick.
+		phase := time.Duration(phases.Int64N(int64(reportPeriod)))
+		wg.Go(func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(phase):
+			}
+			start := time.Now()
+			tick := time.NewTicker(reportPeriod)
+			defer tick.Stop()
+			var behind int64
+			for k := int64(0); ; k++ {
+				// Period k is due at start + k periods; being in a later period
+				// when report k goes out means the periods in between had no report.
+				if b := int64(time.Since(start)/reportPeriod) - k; b > behind {
+					missed.Add(b - behind)
+					behind = b
+				}
+				p := d.Step()
+				r := report{FleetID: fleetID, DriverID: d.ID, Seq: bootSeq + k, DeviceTS: time.Now().UTC(), Lat: p.Lat, Lon: p.Lon}
+				err := send(ctx, hc, tracer, url, token, r)
+				if err != nil && ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					msg := err.Error()
+					lastErr.Store(&msg)
+					failed.Add(1)
+				}
+				sent.Add(1)
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+			}
+		})
+	}
+
+	summary := time.NewTicker(summaryPeriod)
+	defer summary.Stop()
+	var loggedFailed, loggedMissed int64
+	for {
 		select {
 		case <-ctx.Done():
+			wg.Wait()
+			slog.Info("reports at shutdown", "sent_total", sent.Load(), "failed_total", failed.Load(), "missed_total", missed.Load())
 			return nil
-		case <-tick.C:
+		case <-summary.C:
+			f, m := failed.Load(), missed.Load()
+			if f > loggedFailed || m > loggedMissed {
+				var last string
+				if p := lastErr.Load(); p != nil {
+					last = *p
+				}
+				slog.Warn("reports failed or missed", "failed", f-loggedFailed, "missed", m-loggedMissed,
+					"sent_total", sent.Load(), "failed_total", f, "missed_total", m, "last_err", last)
+				loggedFailed, loggedMissed = f, m
+			}
 		}
 	}
 }

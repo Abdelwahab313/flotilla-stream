@@ -16,7 +16,7 @@ make up-local
 step "Building wsprobe"
 go build -o bin/wsprobe ./cmd/wsprobe
 
-step "The dot moves: two strictly rising seqs for D-118 over the live gateway WebSocket"
+step "The dot moves: two strictly rising seqs for D-0001 over the live gateway WebSocket"
 bin/wsprobe -url http://127.0.0.1:18080/ws -n 2 -timeout 60s
 
 step "One trace spans simulator -> ingest -> log -> projector -> live gateway WebSocket write"
@@ -54,8 +54,8 @@ done
 python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$RAW/R0-trace-$trace_id.json"
 echo "trace $trace_id saved to $RAW/R0-trace-$trace_id.json"
 
-step "Secondary: the projector's newest seq for D-118 in Redis rises"
-key='fleet:{fleet-demo}:driver:D-118'
+step "Secondary: the projector's newest seq for D-0001 in Redis rises"
+key='fleet:{fleet-demo}:driver:D-0001'
 a=$(kubectl --context $CTX exec -n flotilla deploy/redis -- redis-cli HGET "$key" seq)
 sleep 2
 b=$(kubectl --context $CTX exec -n flotilla deploy/redis -- redis-cli HGET "$key" seq)

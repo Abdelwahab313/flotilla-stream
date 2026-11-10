@@ -32,8 +32,6 @@ spec:
                   key: token
             - name: FLEET_ID
               value: fleet-demo
-            - name: DRIVER_ID
-              value: D-118
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://tempo.observability.svc:4317
           resources:
@@ -42,7 +40,7 @@ spec:
               memory: 16Mi
             limits:
               cpu: 200m
-              memory: 64Mi
+              memory: 96Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

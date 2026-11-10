@@ -127,6 +127,10 @@ type Graph struct {
 	Build  Build
 	Nodes  []LonLat
 	Edges  []Edge
+	// Out-adjacency in compressed form: the edges leaving node v are
+	// outEdges[outStart[v]:outStart[v+1]], in Edges order.
+	outStart []int32
+	outEdges []int32
 }
 
 // Stats are counted from the loaded graph.
@@ -199,7 +203,29 @@ func Decode(r io.Reader) (*Graph, error) {
 			g.Edges = append(g.Edges, Edge{From: b, To: a, Way: s.Way, Highway: s.Highway, LengthM: s.LengthM, Geom: rev})
 		}
 	}
+	g.indexOut()
 	return g, nil
+}
+
+func (g *Graph) indexOut() {
+	g.outStart = make([]int32, len(g.Nodes)+1)
+	for _, e := range g.Edges {
+		g.outStart[e.From+1]++
+	}
+	for v := range g.Nodes {
+		g.outStart[v+1] += g.outStart[v]
+	}
+	g.outEdges = make([]int32, len(g.Edges))
+	next := slices.Clone(g.outStart[:len(g.Nodes)])
+	for i, e := range g.Edges {
+		g.outEdges[next[e.From]] = int32(i)
+		next[e.From]++
+	}
+}
+
+// Out returns the indices of the edges leaving node v, in Edges order.
+func (g *Graph) Out(v int) []int32 {
+	return g.outEdges[g.outStart[v]:g.outStart[v+1]]
 }
 
 // InDistrict reports whether node i lies in the served district.
