@@ -1,6 +1,7 @@
 # 0005 — Hot path vs cold path
 
 - Status: accepted for the hot path (R0, 2026-11-05); the cold path stays proposed until R5
+- Amended: R1, 2026-11-11 (hot store rebuilt from the log after a Redis loss; Redis on AOF `everysec`; ADR 0001, Amendment — R1)
 - Introduced in: R0, R5
 
 ## Context
@@ -50,10 +51,18 @@ The hot path needs milliseconds; history needs cheap storage and scans
 
 ## Consequences / trade-off accepted
 - Two stores to operate; history lags the hot path by seconds. Only one exists in R0.
-- The hot store is a projection, not a record (ADR 0001). R0 does not rebuild it after a
-  Redis restart: a driver reappears on its next report, and a parked driver does not
-  reappear (R0 Deferred). Rebuild is R3, and dispatch must not read a half-empty geo
-  index before then (R4a).
+- The hot store is a projection, not a record (ADR 0001). From R1 the projector rebuilds it
+  after a Redis wipe or rollback by replaying the log from the offsets it keeps in Redis (ADR
+  0001, Amendment — R1). While a partition replays, `projector:rebuilding` has an entry for it
+  and the geo index is behind the log, so dispatch (R4a) must not read the geo index while that
+  hash has entries. Redis runs AOF `appendfsync everysec` on compose and kind (`6e8da19`), so a
+  crash loses up to about 1 s of writes. Kind still uses `emptyDir`, so a new Redis pod starts
+  empty and the projector rebuilds from the log start.
+- The projector's scripts do not run on Redis Cluster as is. `chunkScript` touches driver keys
+  of many fleets plus the `projector:*` keys in one call, and `claimScript` runs KEYS over the
+  keyspace on a topic reset (`projector.go:47`, `:100`, `:115`), so the `{fleet}` hash tags are
+  not enough on their own. Cluster would need offsets per slot or another scheme. Not tested on
+  Cluster.
 - Redis memory grows with drivers, not with time: one hash and one geo member per driver.
   Sizing is R1.
 - Accepted for the hot path at R0. The cold path stays proposed until R5, and R5 amends

@@ -1,6 +1,7 @@
 # 0003 — Delivery guarantee
 
 - Status: accepted (R0, 2026-11-05)
+- Amended: R1, 2026-11-11 (offset kept in Redis for recovery, not dedupe; ADR 0001, Amendment — R1)
 - Introduced in: R0
 
 ## Context
@@ -27,9 +28,11 @@ newest-wins" is in R0's Out list.
   (`location-projector/main.go:92`), so transactional producers from R4a are safe to
   read.
 - **Store the offset in Redis inside the same script (effectively-once per partition).**
-  Loses because the newest-seq rule already makes a redelivered record a no-op, so the
-  offset adds nothing for dedupe. It returns where a sink cannot compare versions: the
-  ops view stores offsets in the same Postgres transaction as its rows (PLAN).
+  Rejected for dedupe: the newest-seq rule already makes a redelivered record a no-op, so the
+  offset adds nothing there. Adopted in R1 for recovery, because only an offset written with
+  the positions shows that Redis lost writes or went back to an older snapshot (ADR 0001,
+  Amendment — R1). It also returns where a sink cannot compare versions: the ops view stores
+  offsets in the same Postgres transaction as its rows (PLAN).
 - **At-most-once (auto-commit before apply; fire-and-forget produce).** Cheapest. For
   positions alone, the next report heals a loss. Loses because the same rule must hold
   for orders and offers from R4a, where a lost event breaks invariant 3. One guarantee
@@ -49,16 +52,18 @@ Every consumer needs an idempotency rule (sequence numbers, upserts, dedupe keys
 | --- | --- | --- |
 | Device → ingest | At-most-once. The simulator drops a failed report and does not retry (`simulator/main.go:86-89`). | None needed yet. Event id `fleet:driver:seq` is a pure function of the report, so a future retry carries the same id. |
 | Ingest → log | At-least-once from the 202, durable on one broker. `acks=all`, but with 1 replica and `min.insync.replicas` 1 that equals `acks=1`, on a PVC with `deleteClaim: true` (`deploy/base/kafka/kafka.yaml:15-19`, `nodepool.yaml:12-18`). The franz-go v1.22.2 idempotent producer (on by default) dedupes its own retries within one producer session; an ingest restart starts a new session. A 503 after a timeout may still be written. | The projector absorbs any duplicate by seq. It does not read `event_id`. |
-| Log → projector → Redis | At-least-once. Offsets are committed after the batch is applied. | Newest device seq per driver wins, compared and written in one Lua script. Equal or older seq: no write, no publish. The result is the same in any order, including two members briefly racing during a rebalance. |
+| Log → projector → Redis | At-least-once. Offsets are committed after the batch is applied. From R1 the projector resumes from the offset stored in Redis with each chunk, not from this commit, and a replay after a Redis loss publishes nothing up to the bound in `projector:rebuilding` (ADR 0001, Amendment — R1). | Newest device seq per driver wins, compared and written in one Lua script. Equal or older seq: no write, no publish. The result is the same in any order, including two members briefly racing during a rebalance. From R1 the script also checks the partition's owner generation, so an older member is fenced (`TestOlderGenerationIsFenced`). |
 | Redis → live gateway → socket | At-most-once (pub/sub). A slow socket is disconnected, not buffered. | None in the gateway (`hub.go` and `subscriber.go` never compare seq). The socket sees newest-wins only because the script publishes strictly rising seqs per driver. A missed update heals on the driver's next report. A parked driver's last missed update stays missed until R2's snapshot on subscribe. |
 
 - In R0, at-least-once holds from the ingest 202 to Redis, not end to end. The device hop
   and the live push are lossy by design until R1 (device retries, sessions) and R2
   (snapshot on subscribe).
-- A Redis wipe (pod rescheduled, `emptyDir`) is not rebuilt in R0. Offsets are committed
-  past every position, so a driver reappears on its next report and a parked driver
-  does not reappear. No row of the table covers this; it is a decision 1 gap, and the
-  rebuild is R3's.
+- A Redis wipe or rollback (pod rescheduled on `emptyDir`, restore of an older snapshot, AOF
+  losing up to 1 s) is rebuilt from R1. The stored offset falls behind, and the projector
+  rewinds that partition to it and replays without republishing what subscribers already saw
+  (ADR 0001, Amendment — R1; compose faults F1-F4, 1,000/1,000 drivers equal to the log).
+  Records in the log at the rewind that nobody had applied are applied without publishing, so
+  subscribers see them on each driver's next report.
 - A record that fails the same way every time (for example WRONGTYPE in Redis) blocks
   every partition and crash-loops the projector. At-least-once allows no skip. A
   dead-letter topic is deferred.
@@ -66,7 +71,7 @@ Every consumer needs an idempotency rule (sequence numbers, upserts, dedupe keys
 
 ## How it was tested
 - Real redelivery converges: `TestConsumerFailureLeavesBatchUncommittedAndRerunConverges`
-  (`services/location-projector/internal/projector/consumer_test.go:78`, `kfake` +
+  (`services/location-projector/internal/projector/consumer_test.go:385`, `kfake` +
   miniredis, one partition, one group member). Seq 1 and 2 are applied but never
   committed, and seq 3 fails. The rerun re-reads 1–5. Stored seq is 5. The published
   updates are exactly `[1 2 3 4 5]`: the redelivered 1 and 2 published nothing.

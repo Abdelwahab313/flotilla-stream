@@ -1,6 +1,7 @@
 # 0001 — Source of truth
 
 - Status: accepted (R0, 2026-11-05)
+- Amended: R1, 2026-11-11 (the projector resumes from offsets kept in Redis; see "Amendment — R1" below)
 - Introduced in: R0
 
 ## Context
@@ -62,20 +63,19 @@ Replay rebuilds any view; new consumers join without touching producers; failure
   latest-position view needs only the newest record per driver. With time retention, a
   driver silent for more than 3 days drops out of any rebuild. A compacted companion
   topic, or a snapshot, is the candidate when R3 builds rebuilds.
-- Not true yet in R0: a Redis restart does not rebuild hot state from the log, because
-  offsets are already committed. A driver reappears only on its next report, and a
-  driver that stopped reporting does not reappear (R0 Deferred). R0 accepts this
-  decision for the write path only: every projected position comes from the log. The
-  rebuild half of Why is R3's.
+- Since R1 a Redis wipe or rollback is rebuilt from the log. The projector resumes from the
+  offsets it keeps in Redis with the positions they cover, not from Kafka's commit
+  (Amendment — R1, below). Rebuild time at target size is R3's and R9's.
 - With one replica and `min.insync.replicas` 1 locally, the record is only as durable as
   one broker's disk. Replication is R6a.
 
 ## How it was tested
 - Only the log writes to the projection. This is structural, verified by reading the
   code, not by a test: the ingest gateway has no Redis client, and the only Redis writer
-  is `projector.Store.Apply`.
+  is the projector's `Store` (`ApplyChunk` for positions; `Claim` deletes another topic
+  incarnation's positions on a reset).
 - Redelivery converges: `TestConsumerFailureLeavesBatchUncommittedAndRerunConverges`
-  (`services/location-projector/internal/projector/consumer_test.go:78`, `kfake` +
+  (`services/location-projector/internal/projector/consumer_test.go:385`, `kfake` +
   miniredis). The store fails seq 3 of 5, and the consumer stops with nothing past seq 2
   committed. A second consumer in the same group re-reads the records and reaches seq 5.
   The updates published are exactly `[1 2 3 4 5]`, each once.
@@ -95,7 +95,61 @@ Replay rebuilds any view; new consumers join without touching producers; failure
   in `docs/releases/R0.md`.
 - Command: `go test -race -count=1 -tags integration ./...` (`.github/workflows/ci.yml:42`;
   CI run `41905692944` on `abeb343`, green).
-- Not tested in R0: replay from offset zero into an empty store with a new group,
-  resume from a committed offset, and a consumer joining late. Invariant 6 is asserted by
-  the checker from R3. Until then the "replay rebuilds any view" part of Why is assumed,
-  not shown.
+- Shown from R1 for the projection (Amendment — R1): replay from offset zero into an empty
+  store (`TestStartsAtLogStartWithoutStoredOffset`, `TestWipeWhileIdleRebuildsWithoutPublishing`,
+  fault F1 on compose) and resume from a stored offset
+  (`TestResumesFromRedisOffsetNotKafkaCommit`). Not tested: a consumer joining late as a
+  different reader. Invariant 6 is asserted by the checker from R3; until then "replay rebuilds
+  any view" is shown for the projection only.
+
+## Amendment — R1, 2026-11-11: the projector resumes from offsets kept in Redis
+
+**Context.** Resuming from Kafka's commit never reapplies writes Redis loses, so a driver that
+stops reporting stays behind the log and invariant 4's end state fails. Measured 2026-11-10 on
+compose, RDB only: a SIGKILL 64 s after the last save sent 50 of 1,000 drivers to an older seq.
+AOF `everysec` (`6e8da19`) ended 1,000/1,000 equal in the same test, but still loses up to 1 s
+of writes, and everything when the Redis data is gone. Owner's decision, 2026-11-10.
+
+**Options considered.** Kafka's commit plus AOF leaves those two cases open. R3's rebuild
+command cannot detect a silent rollback, so nothing would know to run it. An offset written
+after each batch cannot tell a Redis that lost writes from one that kept them.
+
+**Decision.** The projector keeps its read position per partition in Redis, written in the same
+Lua script as the positions it covers, and resumes from it, never from Kafka's commit.
+- One `chunkScript` (`projector.go:47`) per chunk of up to 100 records of one partition
+  (`consumer.go:28`) checks the topic ID, the owner generation and the stored offset, applies
+  newest-seq-wins per record and moves `projector:offsets[p]` to the chunk's last offset.
+- At assignment `claimScript` (`projector.go:100`) takes ownership, writes -1 where no offset is
+  stored, and first UNLINKs any other topic incarnation's state (`projector.go:115`).
+- Start offsets come from Redis (`consumer.go:108`). A chunk reply or an idle check at most once
+  a second (`consumer.go:459`) that finds Redis behind rewinds and replays without publishing up
+  to a bound kept in `projector:rebuilding`. Kafka's commit stays for lag and is never moved back.
+- A deleted or recreated topic (`consumer.go:286-304`, `:510`) makes the process exit before it
+  applies anything, as franz-go v1.22.2 never adopts the new topic ID (`source.go:124-133`). The
+  restart binds to the current topic.
+
+**Consequences.** The scripts do not run on Redis Cluster as is, and a topic recreate costs one
+blocking KEYS walk (ADR 0005). Records already in the log at a rewind and not yet applied are
+applied without publishing, so subscribers see those drivers on their next report. There is one
+script call per chunk instead of per record, and R1's step load measures it. Assumed, not
+observed: a crash between a chunk and its Kafka commit during a rollback can republish up to 500
+records. The open items are in R1's Deferred list.
+
+**How it was tested** (2026-11-11). `go vet ./...`, `go test -race -count=3 ./...` and
+staticcheck pass. The kfake + miniredis tests include `TestResumesFromRedisOffsetNotKafkaCommit`,
+`TestWipeWhileIdleRebuildsWithoutPublishing`, `TestHandoverMidRebuildKeepsReplayBound` and
+`TestRecreatedTopicIsFatalAndAppliesNothing`. On compose with 1,000 drivers, each driver's Redis
+seq was compared with its max in `position.reported`, and a pub/sub watcher counted updates whose
+seq did not rise (scratch scripts, not in the repo):
+
+| Fault | Log records | Result |
+| --- | --- | --- |
+| F1 FLUSHALL, idle | 32,736 | 1,000/1,000 equal; 32,736 replayed, slowest partition 0.368 s |
+| F2 restart from an older RDB snapshot, idle | 55,977 | 1,000/1,000 equal |
+| F3 SIGKILL under load, RDB only | 100,101 | 1,000/1,000 equal |
+| F4 SIGKILL under load, AOF everysec | 139,356 | 1,000/1,000 equal |
+
+Across the suite: 123,228 updates published, 0 that did not rise; 24 rewinds, 24 rebuilds; 0
+projector restarts. Kafka recreated under a running projector: exit after 7 s, then 14,541 sent
+= 14,541 in the new log and 500/500 equal. Removing the recreate exit, the fetch back-off or the
+UNLINK makes a test fail or hang. Not tested: Redis Cluster, rebuild time at target size (R3, R9).

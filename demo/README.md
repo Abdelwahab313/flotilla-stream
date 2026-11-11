@@ -56,3 +56,5 @@ bin/simulator
 
 Tests: `go test -race ./...`; against the compose Redis: `go test -race -tags integration ./services/location-projector/...`.
 Stop: `docker compose down`.
+
+The projector exits when `position.reported` is deleted or recreated, so a restart binds it to the new topic. In Kubernetes the Deployment restarts it; run this way, start it again by hand. An open map page keeps the old topic's drivers and ignores new updates whose seq is not above theirs, so reload it after a recreate.
