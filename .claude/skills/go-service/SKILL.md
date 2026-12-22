@@ -47,15 +47,15 @@ Then:
   auto-commit on poll.
 - Redelivery after a partial side effect must converge to the same state; test it by
   applying the same batch twice and crashing between effect and commit.
-- No ordering assumption across partition keys (driver vs zone). An accept and a
+- No ordering assumption across partition keys (driver vs city). An accept and a
   heartbeat-loss are never assumed ordered.
 - Owners write through a transactional producer per owned partition; readers use
   `read_committed`. No reader-side epoch filtering (decision 13).
 - Command owners (PLAN Event catalog § Commands): on partition assignment, read to the
   high-water mark, including your own earlier outputs, before answering; dedupe by
-  command id; check expected version, fleet and zone; answer each command id exactly
+  command id; check expected version, fleet and city; answer each command id exactly
   once with the outcome or `command.rejected`; only the owner emits the fact.
-- Producers key with the tenancy-scoped key (`fleet:zone`, `fleet:driver`) and the
+- Producers key with the tenancy-scoped key (`fleet:city`, `fleet:driver`) and the
   shared partitioner; an entity's events go to its one topic (PLAN § Topics).
 
 ## Kafka

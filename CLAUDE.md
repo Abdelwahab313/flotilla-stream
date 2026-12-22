@@ -60,5 +60,11 @@ Feature team, run in order by `/build-feature`:
 
 Stack skills, preloaded by those agents: `design-system`, `console-frontend`, `console-map`, `go-service`.
 
+Team runs (several In-list items in parallel): `lead` and workers as herdr terminals, one
+worktree each under `../flotilla-wt/`, one `lead` holding `main`. Organisation in
+[`docs/team.md`](docs/team.md), worker rules in [`docs/worker-brief.md`](docs/worker-brief.md),
+start/rotate/merge how-to in the `team-handoff` skill. Start with
+`~/.flotilla-lead/team/start.sh`; `scripts/merge-check.sh <worktree>` gates every merge.
+
 ## Commands (fill in as they exist)
 - `make demo-r0` — clean checkout to moving dot.
