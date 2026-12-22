@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rtk git status*)",
+      "Bash(rtk git log *)",
+      "Bash(rtk git show *)",
+      "Bash(rtk git diff *)",
+      "Bash(rtk git branch *)",
+      "Bash(rtk git rev-parse *)",
+      "Bash(rtk git merge-base *)",
+      "Bash(rtk git worktree list*)",
+      "Bash(rtk grep *)",
+      "Bash(rtk ls *)",
+      "Bash(rtk read *)",
+      "Bash(rtk find *)",
+      "Bash(rtk wc *)",
+      "Bash(rtk df *)",
+      "Bash(go build *)",
+      "Bash(go vet *)",
+      "Bash(go test *)",
+      "Bash(gofmt *)",
+      "Bash(scripts/merge-check.sh*)",
+      "Bash(agent-browser lease *)",
+      "Bash(agent-browser release *)",
+      "Bash(agent-browser status*)",
+      "Bash(hc ls*)",
+      "Bash(hc get *)",
+      "Bash(hc read *)",
+      "Bash(hc send *)",
+      "Bash(hc wait *)",
+      "Bash(hc kill *)"
+    ],
+    "deny": [
+      "Bash(go get *)",
+      "Bash(rtk go get *)",
+      "Bash(npm install *)",
+      "Bash(rtk npm install *)",
+      "Bash(git config *)",
+      "Bash(rtk git config *)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(rtk git push *)",
+      "Bash(git tag *)",
+      "Bash(rtk git tag *)"
+    ]
+  },
+  "enabledPlugins": {
+    "delivery-kit@abdelwahab-local": false
+  }
+}
