@@ -63,7 +63,7 @@ An order whose planned or actual stop time is past its promise.
 _Avoid_: Delayed, overdue
 
 **Waiting**:
-An order in its zone's queue with no proposal, offer or assignment.
+An order in its city's dispatch queue with no proposal, offer or assignment.
 _Avoid_: Pending, unassigned, open
 
 **Return to queue**:

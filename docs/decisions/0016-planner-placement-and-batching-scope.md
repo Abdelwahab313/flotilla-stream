@@ -4,25 +4,23 @@
 - Introduced in: R4a
 
 ## Context
-Drivers carry several orders at once (courier and prepared-food delivery): one offer may group several orders and place their pickup and dropoff stops into the driver's route. Orders are partitioned by pickup zone and each zone has a single writer (0006). An offer grouping orders from two zones would need two owners to commit one decision atomically.
+Drivers carry several orders at once (courier and prepared-food delivery): one offer may group several orders and place their pickup and dropoff stops into the driver's route. Each city has a single writer that owns its orders and its drivers (0006). The planner has to sit somewhere that keeps every offer one decision by one writer.
 
 ## Options considered
-- **Group across zones with a two-owner protocol.** Best batches; reintroduces the distributed coordination the single-writer design exists to avoid, and new failure modes for invariants 1 and 2.
-- **City-level dispatch partitions.** One owner sees the whole city, so any orders can be grouped; far fewer writers, hot partitions at peak, longer rebuild on rebalance.
-- **Group within one zone's queue; planner runs inside the zone owner.** Cross-zone work happens as successive offers inserted into the driver's existing route.
+- **Zone-level owners, grouping only within one pickup zone.** More parallelism, but a driver near a border can be read as available by two owners, which needs a per-driver lock outside the log, per-zone route segments and a fold of every zone's commitments into one activity. Batches are weaker near borders.
+- **Zone-level owners with a two-owner protocol for cross-zone offers.** Best batches at that granularity; reintroduces the distributed coordination the single-writer design exists to avoid.
+- **City-level owners; the planner runs inside the city owner.** One owner sees every order and every driver of the city, so any of the city's orders can be grouped and no coordination is needed.
 
 ## Decision
-The planner is a pure, pluggable function inside each zone owner: `Plan(zone queue, candidate drivers with their current routes) → offers` (or proposals in review mode). One offer contains orders from one pickup zone only. A driver has at most one open offer at a time; once it is accepted, another zone's owner may offer more orders, inserted into the same route. Dropoffs may be anywhere. v1 planner: nearest driver, ties broken by fewest active assignments, greedy stop insertion, straight-line ETA at average speed.
+The planner is a pure, pluggable function inside each city owner: `Plan(city queue, candidate drivers with their current routes) → offers` (or proposals in review mode). One offer contains orders of one city. A driver has at most one open offer at a time; once it is accepted, the owner may offer more orders, inserted into the same route. v1 planner: nearest driver, ties broken by fewest active assignments, greedy stop insertion, straight-line ETA at average speed.
 
 ## Why
-Every offer stays one decision by one writer, so "one order, one driver" and "one open offer per driver" hold by construction plus the existing reservation and fencing (0013). The planner can be replaced by a real optimizer without touching the concurrency model.
+Every offer stays one decision by one writer, so "one order, one driver" and "one open offer per driver" hold by construction plus fencing (0013). The planner can be replaced by a real optimizer without touching the concurrency model.
 
 ## Consequences / trade-off accepted
-- Batches are less efficient near zone borders; zone size becomes a planner-quality knob (bigger zones: better batches, less parallelism).
-- Cross-zone batching in one offer needs a new decision (coarser partitions or a two-owner protocol).
-- The planner must be deterministic given its recorded inputs, so a test can re-run it from what `offer.sent` recorded; a rebuilt owner folds its past outputs instead of re-running it (invariant 6).
-- A driver's route can hold stops from several zones' owners. Each owner emits `route.updated` for its own segment, keyed by driver in `driver.facts`; the location projector merges the segments into the driver's route in the hot store, and the planner reads it only while holding the driver's reservation (0013), so two owners never re-plan one driver at once. Activity (idle, offered, on route) is folded by the location projector from every owner's `driver.commitment_changed`, so no single zone decides a driver is idle while another zone still has stops.
-- Open, decided in R4a with 0013: replay rebuilds an owner by folding its own outputs, not by re-running the planner; `offer.sent` records the inputs it was planned from.
+- Planner cost grows with the city's queue and fleet; the R8 burst measures it.
+- The owner emits each driver's whole route (`route.updated`) and its activity (`driver.activity_changed`), since it holds all of the driver's orders.
+- The planner must be deterministic given its recorded inputs, so a test can re-run it from what `offer.sent` recorded; a rebuilt owner folds its own past outputs instead of re-running it (invariant 6).
 
 ## How it was tested
-<!-- Burst into adjacent zones with border drivers: no driver ever has two open offers, no order in two offers; replay of the dispatch log reproduces the same offers. -->
+<!-- Burst into one city: no driver ever has two open offers, no order in two offers; replay of the dispatch log reproduces the same offers. -->

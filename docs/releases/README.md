@@ -12,10 +12,10 @@ in its file is ticked and the tag exists. One slice is `open` at a time.
 | R2 Live dispatcher view | M | Cell-based live fan-out to many dashboards | Ten dashboards, each its own area; position-to-screen p99 | — |
 | R3 Zones and geofence events | M | Enter/exit/dwell; state rebuilt by replay | Zones light up; rebuild equals live | — |
 | R3b Public always-on demo | M | Hardened edge (TLS, short-lived tokens, read-only view, rate limits), small fleet on a cheap cluster, cost metered | Public URL live from a phone; cost panel shows spend | — |
-| R4a Orders and single-writer dispatch | L | Outbox, reservation + pinning + transactional fencing, nearest-available, one order per offer, auto-accept | Orders assigned live; zero double assignment under burst, restart, border test | — |
+| R4a Orders and single-writer dispatch | L | Outbox, single writer per city with transactional fencing, nearest-available from the owner's in-memory index, one order per offer, auto-accept | Orders assigned live; zero double assignment under burst, restart, fenced owner | — |
 | **v0.4 cut** | — | First showable system | README numbers; 60 s clip | — |
 | R4b Offer protocol | L | Offers with expiry, accept/decline, heartbeat loss | Declines and timeouts live; late accept rejected | — |
-| R4c Multi-order routes | M | Several orders per offer, planner interface, route segments across zones, lateness | A driver carries orders from two zones; one turns late | — |
+| R4c Multi-order routes | M | Several orders per offer, planner interface, routes, lateness | A driver carries orders from two zones; one turns late | — |
 | R4d Ops view | M | Console read model, lists and drawers, snapshots and client resync | 100,000 orders scroll; consoles converge after a gateway kill | — |
 | **v0.5 cut** | — | Showable on local cluster | 3-minute video; README | — |
 | R5 Trip history | S | Cold path to columnar history | Replay a driver's day; hot path unaffected | — |

@@ -7,7 +7,7 @@
 ## Context
 R0 moves one driver's position from device to map. Several components need it. Today
 that is the location projector (latest position and geo index in Redis) and the live
-gateway (push to the map). Later come the zone processor, the history sink and the
+gateway (push to the map). Later come zone detection, dispatch, the history sink and the
 checker. Without one ordered record for all of them, each reader would be fed by the
 ingest gateway directly. The gateway's reply to the device would then depend on every
 reader being up. A position lost from Redis could never be rebuilt, a new reader could

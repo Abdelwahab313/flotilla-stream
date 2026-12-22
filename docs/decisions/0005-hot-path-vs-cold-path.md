@@ -62,12 +62,16 @@ The hot path needs milliseconds; history needs cheap storage and scans
   of many fleets plus the `projector:*` keys in one call, and `claimScript` runs KEYS over the
   keyspace on a topic reset (`projector.go:47`, `:100`, `:115`), so the `{fleet}` hash tags are
   not enough on their own. Cluster would need offsets per slot or another scheme. Not tested on
-  Cluster.
+  Cluster, and not planned: the hot store runs as one primary with a replica.
+- The hot store serves screens and queries only (latest position, trail, area queries).
+  Dispatch keeps its own in-memory index built from the log and never reads it (0006).
 - Redis memory grows with drivers, not with time: one hash and one geo member per driver.
   Sizing is R1.
 - Accepted for the hot path at R0. The cold path stays proposed until R5, and R5 amends
   this record. If R5 chooses a different history store, a new record supersedes this
-  one.
+  one. Candidate for R5: ClickHouse, with batched inserts, `ReplacingMergeTree` keyed on
+  the event id so a redelivered batch does not duplicate rows, partitions by day, and TTL
+  tiers for retention.
 - R5's falsifiable test, fixed now: `projector.apply` p99 at R1 load with the history
   sink on and off. R5's exit criterion is "hot path unaffected under load".
 

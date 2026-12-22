@@ -61,12 +61,11 @@ flowchart LR
     CAPI["Console API, C1"]
   end
 
-  LOG[["Event log: Apache Kafka<br/>keyed by driver id or zone id"]]
+  LOG[["Event log: Apache Kafka<br/>keyed by driver id or city id"]]
 
   subgraph PROC["Processors, one job each"]
-    LP["Location projector<br/>driver owner"]
-    ZP["Zone processor"]
-    DP["Dispatch processor<br/>zone owner, single writer per zone"]
+    LP["Location projector<br/>driver owner, zone detection"]
+    DP["Dispatch processor<br/>city owner, single writer per city"]
     AP["Alert processor, C1"]
     NS["Notification sink, C2"]
     OV["Ops view, R4d"]
@@ -74,9 +73,9 @@ flowchart LR
   end
 
   subgraph READ["Read stores"]
-    REDIS[("Hot state: Redis<br/>latest position + geo index")]
-    OVDB[("Ops read model<br/>own Postgres, R4d")]
-    HIST[("History store<br/>columnar, chosen in R5")]
+    REDIS[("Hot state: Redis<br/>latest position, zone membership, geo index, trails")]
+    OVDB[("Ops read model<br/>own database on the shared Postgres, R4d")]
+    HIST[("History store<br/>ClickHouse, planned R5")]
   end
 
   LG["Live gateway<br/>WebSocket, cells, watch, city stream"]
@@ -87,15 +86,11 @@ flowchart LR
   RELAY -- "orders, zones, settings" --> LOG
   CON -- "dispatcher commands" --> CAPI
   CAPI -- "command.requested" --> LOG
-  LOG -- "positions, commitments, duty commands" --> LP
+  LOG -- "positions, duty commands" --> LP
   LP --> REDIS
-  LP -- "live positions" --> LG
-  LP -- "connectivity, activity, duty" --> LOG
-  LOG -- "position.reported" --> ZP
-  ZP -- "zone events" --> LOG
-  LOG -- "orders, offer replies, commands, driver facts" --> DP
-  DP -- "offers, assignments, commitments, route segments" --> LOG
-  DP -. "nearest available, reservation" .-> REDIS
+  LP -- "connectivity, duty, zone events" --> LOG
+  LOG -- "orders, positions, offer replies, commands, driver facts" --> DP
+  DP -- "offers, assignments, activity, routes" --> LOG
   LOG -- "dispatch, driver and zone events" --> AP
   AP -- "alerts, incidents" --> LOG
   LOG -- "message requests" --> NS
@@ -103,7 +98,7 @@ flowchart LR
   NS -. "driver messages" .-> SIM
   LOG --> OV --> OVDB
   LOG --> HS --> HIST
-  LOG -- "zone, dispatch, alert events" --> LG
+  LOG -- "positions (from R2), zone, dispatch, alert events" --> LG
   REDIS -. "latest-position and trail queries" .-> LG
   LG --> CON
   OV -. "lists, drawers, snapshots" .-> CON
@@ -116,20 +111,19 @@ flowchart LR
 
 1. The simulator sends `position.reported` with driver id, device sequence number and device timestamp. In R0 this is one driver posting over HTTP with a static token. From R1 the report is keyed by (device session, sequence) so a rebooted device is not frozen out (decision 4).
 2. The ingest gateway validates and normalizes the report and writes it to Kafka, keyed by driver id. From R1 it also drops duplicates by device sequence and sheds load with an explicit retry-after (decision 8).
-3. The location projector keeps the report only if it is newer than what is stored, and writes it to Redis (`HSET` plus `GEOADD`, fleet-prefixed keys). It emits `driver.connectivity_changed` (live, stale) from R2 and forwards the live position to the live gateway over Redis pub/sub, published by the same script that writes the position. Pub/sub can drop an update; the driver's next update replaces it.
-4. The zone processor emits `zone.entered`, `zone.exited` and `zone.dwell_exceeded` (R3).
+3. The location projector keeps the report only if it is newer than what is stored, and writes it to Redis (`HSET` plus `GEOADD`, fleet-prefixed keys). It emits `driver.connectivity_changed` (live, stale) from R2. Until R2 it also forwards the live position to the live gateway over Redis pub/sub, published by the same script that writes the position; pub/sub can drop an update, and the driver's next update replaces it.
+4. From R3 the location projector tests the position against the zones and emits `zone.entered`, `zone.exited` and `zone.dwell_exceeded`, keeping each driver's zone membership beside its position.
 5. The history sink batches the report into the history store (R5).
-6. The live gateway pushes the update over WebSocket to the MapLibre page. In R0 every update goes to every page. From R2 each dashboard subscribes to map cells and gets at most one update per driver per interval (decision 9).
-
-The live gateway never consumes `position.reported`, so positions reach it only through the projector.
+6. The live gateway pushes the update over WebSocket to the MapLibre page. In R0 every update goes to every page. From R2 the gateway reads `position.reported` from the log itself, drops a position older than the driver's newest, and each dashboard subscribes to map cells and gets at most one update per driver per interval, with its topic, partition and offset (decision 9).
+7. From R4a the dispatch processor that owns the driver's city reads the same report into its in-memory index of the city's drivers.
 
 ### An order's life
 
 1. An order API client creates an order. The order service writes the order row and an outbox row in one Postgres transaction (R4a, decision 7).
-2. The outbox relay publishes `order.created` to `zone.dispatch`, keyed by the pickup zone.
-3. The dispatch processor that owns that zone reserves the nearest available driver pinned to the zone, then sends `offer.sent` through its transactional producer (decisions 6 and 13, see [Dispatch without double assignment](#dispatch-without-double-assignment)).
-4. In R4a an offer carries one order, is accepted automatically and becomes `assignment.confirmed`. In R4b the device accepts or declines through the ingest gateway, an unanswered offer becomes `offer.expired`, and a driver whose connectivity turns lost has the open offer released (`offer.released`). In R4c one offer can carry several orders from one pickup zone, inserted into the driver's route (decision 16).
-5. The simulator reports pickup and delivery as device commands through the ingest gateway, and the zone owner answers with `order.picked_up`, then `order.delivered` or `order.delivery_failed` (R4a), so every order can resolve.
+2. The outbox relay publishes `order.created` to `city.dispatch`, keyed by the order's city.
+3. The dispatch processor that owns that city picks the nearest available driver of the city from its own in-memory index, then sends `offer.sent` through its transactional producer (decisions 6 and 13, see [Dispatch without double assignment](#dispatch-without-double-assignment)).
+4. In R4a an offer carries one order, is accepted automatically and becomes `assignment.confirmed`. In R4b the device accepts or declines through the ingest gateway, an unanswered offer becomes `offer.expired`, and a driver whose connectivity turns lost has the open offer released (`offer.released`). In R4c one offer can carry several orders of the city, inserted into the driver's route (decision 16).
+5. The simulator reports pickup and delivery as device commands through the ingest gateway, and the city owner answers with `order.picked_up`, then `order.delivered` or `order.delivery_failed` (R4a), so every order can resolve.
 6. The live gateway shows the assignment on the map. From R4d the ops view projects the same events into the console's lists and drawers, and order status for API reads comes from there.
 
 ### Components
@@ -139,21 +133,20 @@ The live gateway never consumes `position.reported`, so positions reach it only 
 | Device simulator | Drives realistic movement on a real road network for any OpenStreetMap extract and runs load profiles. Adversarial by default: reordering, duplicates, reboots that reset sequence numbers, reconnect storms, clock skew. Honors retry-after. Later also accept, decline, late accepts and disconnects. A control API for the console's operator drawer (Day profile, order bursts, fault injection), deployed in the local overlay only | None | Simulator instances | R0, one driver; roads and load in R1; control API C1 |
 | Ingest gateway | Authenticates devices, validates and normalizes reports, drops duplicates by device sequence, sheds load with retry-after, writes to the log keyed by driver. Writes device reports that can race a dispatcher (picked up, delivered, failed, duty) as commands | None | Connections and request rate | R0: validate, normalize, static token, write to the log; dedupe and load shedding R1; device commands R4a |
 | Event log (Apache Kafka, KRaft mode) | Durable, ordered per partition, replayable, retained for days. The source of truth for movement and decisions | Partitions | Partition count | R0, one broker, one topic |
-| Location projector | Driver owner. Keeps each driver's latest position (newest wins), the geo index, connectivity (live, stale, lost) and a capped 15-minute trail. Folds every zone owner's commitments into one activity (idle, offered, on route), emits `driver.lost_in_zone` for a lost driver carrying picked-up orders, owns duty commands, and forwards live positions to the live gateway | Hot state store | Partitions consumed | R0; connectivity R2, lost R4b; activity R4c; trail R4d; duty and lost-in-zone C1 |
-| Hot state store (Redis) | Latest position and status per driver, plus a geo index for nearest queries | In memory, persisted for restart | Memory and shards | R0, on `emptyDir` with no rebuild after a restart (R0 Deferred) |
-| Live gateway | Holds console connections. Forwards events by map cell, by watched driver id (up to 10) and as a per-city event stream with its true rate and 1-in-N sampling, each event with its topic, partition and offset. Filters by fleet and city before sending. Serves latest-position and 15-minute trail queries from the hot store | Connection state | Connections | R0; cells R2; city stream R3; fleet and city filter R3b; trail R4d; watch C1 |
-| Zone processor | Runs point-in-polygon tests on each position, emits enter, exit and dwell, keeps per-driver zone membership rebuildable from the log | Local, rebuildable | Partitions consumed | planned, R3 |
-| Identity service | Seeded users, roles and allowed cities. Fleet-scoped API keys, hashed and shown once. Issues short-lived signed tokens that the gateways verify locally | Its own store | Request rate (low) | planned, R3b; API keys C2 |
-| Order service and outbox relay | Order API and import jobs, zone definitions and fleet settings. Writes each change and an outbox row in one transaction, and the relay publishes them to the log. Order status for API reads comes from the ops view, so the order store holds only what this service writes | Order store (Postgres) | Request rate (low) | planned, R4a; imports C2 |
-| Dispatch processor | Zone owner. One writer per zone matches waiting orders to the nearest available driver, sends and releases offers, judges every zone-keyed command, and emits its zone's time-driven facts (order late, late to assign, offer expiry) and, per driver, its commitment and its route segment | In-memory zone state rebuilt from the log, with a checkpoint | Zone partitions; reads `driver.facts` as a broadcast reader, not as a group member | planned, R4a; offer protocol R4b; routes and lateness R4c; dispatcher commands C1 |
-| Alert processor | Derives alerts from events, at most one open per kind and subject. Groups them into incidents per kind, zone and window, owns claim and acknowledge commands, and resolves when the condition clears | Local, rebuildable from the log | Zone partitions | planned, C1 |
-| Ops view | Projects dispatch, driver, alert and zone-membership events into the console's read model and stores each partition's offset in the same transaction as the rows. Serves lists with server-side paging, counts and search, drawers, Day overview KPIs, and snapshots stamped with their cut offsets. Runs export jobs to object storage | Read model (its own Postgres), object storage for exports | Partitions consumed (projector); request rate (query API) | planned, R4d; Day overview C1; exports C2 |
+| Location projector | Driver owner. Keeps each driver's latest position (newest wins), the geo index, connectivity (live, stale, lost) and a capped 15-minute trail. Tests each position against the zones and emits enter, exit and dwell, keeping per-driver zone membership beside the position. Owns duty commands. Until R2 it also forwards live positions to the live gateway over Redis pub/sub | Hot state store | Partitions consumed | R0; connectivity R2, lost R4b; zones R3; trail R4d; duty C1 |
+| Hot state store (Redis) | Latest position, status and zone membership per driver, a geo index for area queries, and trails. Serves screens and queries, never a dispatch decision | In memory, persisted for restart; one primary with a replica, not sharded | Memory | R0; AOF `everysec` and rebuild from the log R1 |
+| Live gateway | Holds console connections. From R2 reads the log directly and drops a position older than the driver's newest. Forwards events by map cell, by watched driver id (up to 10) and as a per-city event stream with its true rate and 1-in-N sampling, each event with its topic, partition and offset. Filters by fleet and city before sending. Serves latest-position and 15-minute trail queries from the hot store | Connection state | Connections | R0; reads the log and cells R2; city stream R3; fleet and city filter R3b; trail R4d; watch C1 |
+| Identity service | Seeded users, roles and allowed cities. Fleet-scoped API keys, hashed and shown once. Issues short-lived signed tokens that the gateways verify locally | Its own database on the shared Postgres server | Request rate (low) | planned, R3b; API keys C2 |
+| Order service and outbox relay | Order API and import jobs, zone definitions and fleet settings. Writes each change and an outbox row in one transaction, and the relay publishes them to the log. Order status for API reads comes from the ops view, so the order store holds only what this service writes | Order store (its own database on the shared Postgres server) | Request rate (low) | planned, R4a; imports C2 |
+| Dispatch processor | City owner. One writer per city matches waiting orders to the nearest available driver of the city from its own in-memory index, sends and releases offers, judges every city-keyed command, and emits its city's time-driven facts (order late, late to assign, offer expiry), each driver's activity and route, and `driver.lost_in_zone` for a lost driver carrying picked-up orders | In-memory city state (orders, offers, its drivers' positions, duty, connectivity, routes) rebuilt from the log, with a checkpoint | City partitions; reads `position.reported` and `driver.facts` as a broadcast reader, not as a group member | planned, R4a; offer protocol R4b; routes and lateness R4c; dispatcher commands C1 |
+| Alert processor | Derives alerts from events, at most one open per kind and subject. Groups them into incidents per kind, zone and window, owns claim and acknowledge commands, and resolves when the condition clears | Local, rebuildable from the log | City partitions | planned, C1 |
+| Ops view | Projects dispatch, driver, alert and zone-membership events into the console's read model and stores each partition's offset in the same transaction as the rows. Serves lists with server-side paging, counts and search, drawers, Day overview KPIs, and snapshots stamped with their cut offsets. Runs export jobs to object storage | Read model (its own database on the shared Postgres server), object storage for exports | Partitions consumed (projector); request rate (query API) | planned, R4d; Day overview C1; exports C2 |
 | Console API | The console's write entry. Checks role, fleet and city and writes `command.requested`. The console reads from the ops view directly | None | Request rate | planned, C1 |
 | Notification sink | Delivers driver messages through pluggable channels, device push first, and dedupes by command id | Dedupe set, rebuildable | Partitions consumed | planned, C2 |
 | History sink | Batches positions and events into the history store with idempotent writes and retention tiers | History store | Batch size and partitions | planned, R5 |
-| History store | Columnar, compressed, cheap: trails, events, analytics queries | Disk | Storage | open, chosen in R5 |
+| History store (ClickHouse) | Columnar, compressed, cheap: trails, events, analytics queries | Disk | Storage | planned, R5 (decided there, ADR 0005) |
 
-Services are split only where scaling or failure behavior differs. The order service and the dispatch processor share a domain but not a scaling profile, so they are separate. Zone definitions and the order API share both, so they live in one service.
+Services are split only where scaling or failure behavior differs. The order service and the dispatch processor share a domain but not a scaling profile, so they are separate. Zone definitions and the order API share both, so they live in one service. Zone detection shares both with the location projector (same input, same key), so it runs inside the projector.
 
 ### What R0 builds
 
@@ -204,12 +197,11 @@ Delivery is at-least-once everywhere, so every consumer has a written idempotenc
 | --- | --- |
 | Simulator | Producer only. Duplicates are injected on purpose |
 | Ingest gateway | Drop duplicates by device sequence (R1). R0 does no dedupe beyond the projector's newest-wins |
-| Location projector | Newest (session, sequence) wins per driver, and a new session is accepted unconditionally (decision 4, R1). R0: newest sequence wins. As driver owner it dedupes duty commands by command id (C1) |
-| Live gateway | Coalesces to one update per driver per interval (decision 9, R2) |
-| Zone processor | Not written yet, due in R3. Invariants 5 and 6 are its checks |
+| Location projector | Newest (session, sequence) wins per driver, and a new session is accepted unconditionally (decision 4, R1). R0: newest sequence wins. As driver owner it dedupes duty commands by command id (C1). Zone events are produced before the position is applied, with an event id derived from (driver, session, sequence, zone, kind), so a rerun's duplicate is dropped by readers (R3; invariants 5 and 6) |
+| Live gateway | From R2: newest (session, sequence) wins per driver, then coalesces to one update per driver per interval (decision 9) |
 | Identity service | Not applicable, no log consumer |
 | Order service and outbox relay | The relay must be idempotent (decision 7). Import jobs are idempotent on (fleet, external reference) (C2) |
-| Dispatch processor | Single writer per zone (decision 6), `SET NX` reservation per driver, and a transactional producer per owned partition, so a fenced owner's writes never commit (decision 13). Commands are deduped by command id over a window checkpointed with the committed offsets |
+| Dispatch processor | Single writer per city (decision 6), and a transactional producer per owned partition, so a fenced owner's writes never commit (decision 13). Commands are deduped by command id over a window checkpointed with the committed offsets |
 | Alert processor | At most one open alert per kind and subject, so redelivery does not raise a second alert (C1 exit criterion: alerts per condition = 1) |
 | Ops view | Stores each partition's offset in the same transaction as the rows (R4d) |
 | Console API | Not a log consumer. Every command carries a client-generated command id, and its owner dedupes by it |
@@ -308,25 +300,19 @@ deploy/
 
 ## Dispatch without double assignment
 
-A single writer per zone partition (decision 6) means one order cannot be matched twice. That protects only the order side. A driver near a zone border can be read as available by two zone owners within projector lag and get two offers, and an old owner that is partitioned but still running can keep offering during a rebalance. Decision 13 closes both gaps. A driver is pinned to the owner of its projected current zone, and the owner reserves the driver before offering. Each owner writes through a transactional producer per owned partition, so its outputs and offsets commit together and the broker rejects a fenced owner's writes, and readers use `read_committed`. I rejected filtering by epoch on the reader side, because `driver.facts` gets events from every zone owner and a valid owner's event would be dropped. The reservation is a lock, and I name it as one. It costs one extra round-trip per offer, its failure modes are tested in R9, and the transaction commit cost is measured against the assignment p99. One item is still open for R4a: the reservation lives only in Redis, not in the log, so if Redis restarts while offers are open, a second zone can offer to the same driver. All of this is planned for R4a.
+Dispatch is owned per city (decision 6). A driver works in one city, and one writer owns every order and every driver of that city, so one order cannot be matched twice and one driver cannot get two open offers, with no lock between owners. The owner matches from its own in-memory index of the city's drivers, built from `position.reported` and `driver.facts`, so every input to a decision is in the log and a rebuilt owner sees what the old one saw; it never reads Redis. The remaining gap is an old owner that is partitioned but still running and keeps offering during a rebalance. Decision 13 closes it: each owner writes through a transactional producer per owned partition, so its outputs and offsets commit together and the broker rejects a fenced owner's writes, and readers use `read_committed`. I rejected filtering by epoch on the reader side, because `driver.facts` gets events from several producers and a valid owner's event would be dropped. The cost is that a city's dispatch throughput is bounded by one consumer: assumed about 28 orders/s at 50,000 drivers and 2 orders per driver-hour, measured by the R8 burst. The transaction commit cost is measured against the assignment p99. All of this is planned for R4a.
 
 ```mermaid
 sequenceDiagram
   participant O as Order service
-  participant L as Kafka, zone.dispatch partition
-  participant D as Dispatch owner of zone Z
-  participant R as Redis
-  participant C as Downstream consumers, read_committed
-  O->>L: order.created via outbox, key = pickup zone
+  participant L as Kafka, city.dispatch partition
+  participant D as Dispatch owner of city C
+  participant X as Downstream consumers, read_committed
+  O->>L: order.created via outbox, key = fleet:city
   L->>D: consume
-  D->>R: nearest available drivers pinned to Z
-  D->>R: SET NX reservation per driver, TTL longer than offer expiry
-  alt reservation acquired
-    D->>L: offer.sent and consumed offsets in one transaction
-  else driver already reserved
-    D->>R: try the next nearest driver
-  end
-  L->>C: offer.sent, once the transaction commits
+  D->>D: nearest available driver of C from its in-memory index
+  D->>L: offer.sent and consumed offsets in one transaction
+  L->>X: offer.sent, once the transaction commits
   Note over D,L: the broker rejects a fenced owner's transaction
 ```
 
@@ -360,11 +346,11 @@ Only tools named in the repo's plan, slice files or agent definitions.
 | Language | Go client libraries: franz-go, go-redis v9, coder/websocket, OpenTelemetry Go | Clients for Kafka, Redis, WebSocket and OpenTelemetry | R0 |
 | Messaging | Apache Kafka 4.x (KRaft) | The event log | R0 |
 | Cluster and delivery | Strimzi | Runs Kafka on kind and GKE | R0 |
-| Messaging | Redis pub/sub | Carries live positions from the location projector to the live gateway | R0 |
+| Messaging | Redis pub/sub | Carries live positions from the location projector to the live gateway | R0; replaced by the gateway reading the log in R2 |
 | Messaging | Device channel for `offer.sent` | Delivers offers to the simulated device | open, chosen in R4b |
-| Storage | Redis | Latest position, geo index, dispatch reservations | R0; reservations planned, R4a |
-| Storage | Postgres | Order store and transactional outbox; the ops view's read model in its own database | planned, R4a; ops view R4d |
-| Storage | History store (columnar) | Trails, events and analytics queries | open, chosen in R5 |
+| Storage | Redis, one primary with a replica | Latest position, zone membership, geo index, trails | R0 |
+| Storage | Postgres, one server | Separate databases for the order store and transactional outbox, the ops view's read model, and the identity service | planned: identity R3b, order store R4a, ops view R4d |
+| Storage | ClickHouse | History store: trails, events and analytics queries | planned, R5 (decided there, ADR 0005) |
 | Edge and UI | WebSocket | Live gateway push to dashboards | R0 |
 | Edge and UI | Static HTML + MapLibre | The live map in R0 | R0 |
 | Edge and UI | TypeScript + React 19 + MapLibre, built with Vite | The console, the dispatcher's product UI. Node is a build and dev tool only, and a Go binary serves the built files | planned, R2 |
@@ -396,21 +382,21 @@ Seventeen records, one page each: Context, Options, Decision, Consequences, How 
 | # | Decision | Choice | Release |
 | --- | --- | --- | --- |
 | 0001 | [Source of truth](docs/decisions/0001-source-of-truth.md) | Append-only partitioned event log, and every store is a projection of it | R0 |
-| 0002 | [Partition keys](docs/decisions/0002-partition-keys.md) | Positions by driver; orders, offers, assignments and zone events by zone | R0, R4a |
+| 0002 | [Partition keys](docs/decisions/0002-partition-keys.md) | Positions and driver facts by driver; orders, offers, assignments, alerts and zone events by city | R0, R4a |
 | 0003 | [Delivery guarantee](docs/decisions/0003-delivery-guarantee.md) | At-least-once with idempotent consumers, not exactly-once | R0 |
 | 0004 | [Ordering and late data](docs/decisions/0004-ordering-and-late-data.md) | Newest (session, sequence) wins per driver; a new session is accepted unconditionally | R1 |
 | 0005 | [Hot path vs cold path](docs/decisions/0005-hot-path-vs-cold-path.md) | Latest state in memory with a geo index, history in a columnar store | R0, R5 |
-| 0006 | [Dispatch concurrency](docs/decisions/0006-dispatch-concurrency.md) | Single writer per zone partition | R4a |
+| 0006 | [Dispatch concurrency](docs/decisions/0006-dispatch-concurrency.md) | Single writer per city partition, matching from its own in-memory index built from the log | R4a |
 | 0007 | [Writes that cross a database and the log](docs/decisions/0007-transactional-outbox.md) | Transactional outbox with an idempotent relay | R4a |
 | 0008 | [Backpressure](docs/decisions/0008-backpressure.md) | Bounded queues, gateway sheds with retry-after, consumers pause on lag | R1, R8 |
-| 0009 | [Live fan-out](docs/decisions/0009-live-fan-out.md) | Cell subscriptions, one update per driver per interval | R2 |
+| 0009 | [Live fan-out](docs/decisions/0009-live-fan-out.md) | Gateway reads the log; cell subscriptions, one update per driver per interval | R2 |
 | 0010 | [Schema evolution](docs/decisions/0010-schema-evolution.md) | Versioned schemas, backward-compatible changes only, checked in the pipeline | R3 |
 | 0011 | [Elasticity](docs/decisions/0011-elasticity.md) | Autoscale on lag, not CPU; drain and commit before scale-in | R6b |
 | 0012 | [Failure domains](docs/decisions/0012-failure-domains.md) | Stateful components replicated across zones, disruption budgets | R6a, R6b |
-| 0013 | [Driver-side exclusivity and owner fencing](docs/decisions/0013-driver-exclusivity-and-owner-fencing.md) | Zone pinning, `SET NX` reservation, fencing through a transactional producer per owned partition | R4a |
+| 0013 | [Driver-side exclusivity and owner fencing](docs/decisions/0013-driver-exclusivity-and-owner-fencing.md) | A driver works in one city, so no lock; fencing through a transactional producer per owned partition | R4a |
 | 0014 | [Cost as a measured, pluggable signal](docs/decisions/0014-cost-as-measured-signal.md) | In-cluster cost agent with a pluggable billing adapter, GKE first | R3b, R8 |
 | 0015 | [Tenancy model](docs/decisions/0015-tenancy-model.md) | Fleet is the tenant; logical isolation on shared partitions and stores; tokens carry fleet and allowed cities | R3b |
-| 0016 | [Planner placement and batching scope](docs/decisions/0016-planner-placement-and-batching-scope.md) | Pure planner inside each zone owner; one offer groups orders from one pickup zone | R4a, R4c |
+| 0016 | [Planner placement and batching scope](docs/decisions/0016-planner-placement-and-batching-scope.md) | Pure planner inside each city owner; one offer groups orders of one city | R4a, R4c |
 | 0017 | [Console frontend stack](docs/decisions/0017-console-frontend-stack.md) | TypeScript, React 19, MapLibre, built with Vite; Go serves the static output; client state split by rate | R2 |
 
 ## Event catalog
@@ -420,13 +406,13 @@ Six topics. Every event carries an event id for dedupe, a schema version, a trac
 | Topic | Key | Events | Retention |
 | --- | --- | --- | --- |
 | `position.reported` | driver id | `position.reported` (R0) | 3 days |
-| `driver.facts` | driver id | `driver.connectivity_changed` (R2; lost in R4b); `driver.commitment_changed`, `driver.activity_changed`, `route.updated` (R4c); `driver.duty_changed` (C1); `driver.message_requested`, `driver.message_delivered`, `driver.message_failed`, `driver.message_read` (C2); driver-keyed commands and rejections | 30 days |
-| `zone.dispatch` | zone id | `order.created`, `offer.sent`, `assignment.confirmed`, `order.picked_up`, `order.delivered`, `order.delivery_failed` (R4a); `offer.accepted`, `offer.declined`, `offer.expired`, `offer.released` (R4b); `order.late` (R4c); `order.cancelled`, `order.late_to_assign`, `proposal.created`, `proposal.approved`, `proposal.rejected`, `proposal.withdrawn`, `assignment.released` (C1); zone-keyed commands and rejections | 30 days |
-| `zone.alerts` | zone id; city id for import results | `alert.raised`, `alert.claimed`, `alert.acknowledged`, `alert.resolved`, `driver.lost_in_zone` (C1); `import.finished` (C2) | 7 days |
-| `zone.membership` | zone id | `zone.entered`, `zone.exited`, `zone.dwell_exceeded` (R3) | 7 days |
+| `driver.facts` | driver id | `driver.connectivity_changed` (R2; lost in R4b); `driver.activity_changed`, `route.updated` (R4c); `driver.duty_changed` (C1); `driver.message_requested`, `driver.message_delivered`, `driver.message_failed`, `driver.message_read` (C2); driver-keyed commands and rejections | 30 days |
+| `city.dispatch` | city id | `order.created`, `offer.sent`, `assignment.confirmed`, `order.picked_up`, `order.delivered`, `order.delivery_failed` (R4a); `offer.accepted`, `offer.declined`, `offer.expired`, `offer.released` (R4b); `order.late` (R4c); `order.cancelled`, `order.late_to_assign`, `proposal.created`, `proposal.approved`, `proposal.rejected`, `proposal.withdrawn`, `assignment.released` (C1); city-keyed commands and rejections | 30 days |
+| `city.alerts` | city id | `alert.raised`, `alert.claimed`, `alert.acknowledged`, `alert.resolved`, `driver.lost_in_zone` (C1); `import.finished` (C2) | 7 days |
+| `city.membership` | city id | `zone.entered`, `zone.exited`, `zone.dwell_exceeded` (R3) | 7 days |
 | `fleet.config` | `fleet:zone` for zones, `fleet` for settings | `zone.defined` (R3 from a seed job, the order service from R4a); `fleet.settings_changed` (C1) | Forever, not compacted |
 
-Each entity's events live in exactly one topic, so a reader can version an entity by the offset of the last event applied to it within that topic and partition, and the live gateway forwards every event with its topic, partition and offset (decision 17). Every producer uses the same partitioner and the fleet-scoped key (`fleet:zone`, `fleet:driver`, decision 15). Event names added after the original thirteen are proposed and get fixed when their slice opens.
+Each entity's events live in exactly one topic, so a reader can version an entity by the offset of the last event applied to it within that topic and partition, and the live gateway forwards every event with its topic, partition and offset (decision 17). Every producer uses the same partitioner and the fleet-scoped key (`fleet:city`, `fleet:driver`, decision 15). Event names added after the original thirteen are proposed and get fixed when their slice opens.
 
 A dispatcher action, or a device report that can race one (picked up, delivered, failed, duty), is never a direct write. It is a `command.requested` in the subject's topic, judged in log order by the subject's owner: the dispatch processor for orders, offers and assignments, the alert processor for incidents, the location projector for duty. Every command id gets exactly one answer, either the outcome event carrying that id or `command.rejected` with a reason (`lost_race`, `invalid_state`, `not_eligible`, `not_permitted`, `not_found`). A dispatcher command carries the subject version the dispatcher saw, so a stale one is rejected as `lost_race` and names the events that won. Owners dedupe by command id, and a new owner reads to the high-water mark before answering anything, so a command answered just before a crash is not answered again. Device commands start in R4a and dispatcher commands in C1.
 
